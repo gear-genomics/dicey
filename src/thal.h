@@ -481,16 +481,14 @@ openParamFile(const char* fname)
 {
    FILE* file;
    char* paramdir;
-   file = fopen(fname, "rt");
-   if (!file) {
-      paramdir = (char*) safe_malloc(strlen(parampath) + strlen(fname) + 1);
-      strcpy(paramdir, parampath);
-      strcat(paramdir, fname);
-      if (!(file = fopen(paramdir, "rt"))) {
-	fputs("Error opening params file\n", stderr);
-      }
-      free(paramdir);
+   /* Only the configured directory, a file of the same name in the working directory must not be used */
+   paramdir = (char*) safe_malloc(strlen(parampath) + strlen(fname) + 1);
+   strcpy(paramdir, parampath);
+   strcat(paramdir, fname);
+   if (!(file = fopen(paramdir, "rt"))) {
+     fputs("Error opening params file\n", stderr);
    }
+   free(paramdir);
    return file;
 }
 

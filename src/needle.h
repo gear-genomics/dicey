@@ -102,10 +102,12 @@ namespace dicey
 	  // Recursion
 	  TScoreValue prevprevsub = prevsub;
 	  prevsub = s[col];
-	  s[col] = std::max(std::max(prevprevsub + _score(a1, a2, p1, p2, row-1, col-1, sc), prevsub + _verticalGap(ac, col, n, sc.ge)), s[col-1] + _horizontalGap(ac, row, m, sc.ge));
+	  TScoreValue diagsc = prevprevsub + _score(a1, a2, p1, p2, row-1, col-1, sc);
+	  s[col] = std::max(std::max(diagsc, prevsub + _verticalGap(ac, col, n, sc.ge)), s[col-1] + _horizontalGap(ac, row, m, sc.ge));
 
-	  // Trace
-	  if (s[col] ==  s[col-1] + _horizontalGap(ac, row, m, sc.ge)) bit3[row * mf + col] = true;
+	  // Trace, on ties a mismatch is preferred over a gap
+	  if (s[col] == diagsc) {}
+	  else if (s[col] ==  s[col-1] + _horizontalGap(ac, row, m, sc.ge)) bit3[row * mf + col] = true;
 	  else if (s[col] == prevsub + _verticalGap(ac, col, n, sc.ge)) bit4[row * mf + col] = true;
 	}
       }

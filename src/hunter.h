@@ -1,9 +1,9 @@
 #ifndef HUNTER_H
 #define HUNTER_H
 
-#include <sdsl/suffix_arrays.hpp>
 
 #include <fstream>
+#include <limits>
 #include <iomanip>
 
 #include <boost/dynamic_bitset.hpp>
@@ -28,8 +28,8 @@
 #include "neighbors.h"
 #include "util.h"
 #include "needle.h"
+#include "fmindex.h"
 
-using namespace sdsl;
 
 namespace dicey
 {
@@ -61,7 +61,12 @@ namespace dicey
     DnaHit(int32_t sc, uint32_t const refIndex, uint32_t const s, char const orient, std::string const& ra, std::string const& qa) : score(sc), chr(refIndex), start(s), strand(orient), refalign(ra), queryalign(qa) {}
 
     bool operator<(const DnaHit& b) const {
-      return ((score > b.score) || ((score == b.score) && (chr < b.chr)) || ((score == b.score) && (chr == b.chr) && (start < b.start)));
+      if (score != b.score) return (score > b.score);
+      if (chr != b.chr) return (chr < b.chr);
+      if (start != b.start) return (start < b.start);
+      if (strand != b.strand) return (strand < b.strand);
+      if (refalign != b.refalign) return (refalign < b.refalign);
+      return (queryalign < b.queryalign);
     }
   };
 
@@ -113,7 +118,7 @@ namespace dicey
       err["type"] = msgtype;
       err["title"] = msg[i];
       if (i>0) rcfile << ',';
-      rcfile << err.dump();
+      rcfile << err.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
     rcfile << "]";
     if (!errors) {
@@ -130,15 +135,16 @@ namespace dicey
       meta["maxmatches"] = c.max_locations;
       meta["hamming"] = (!c.indel);
       meta["forwardonly"] = (!c.reverse);
-      rcfile << meta.dump() << ',';
+      rcfile << meta.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ',';
 
 
-      uint32_t oldchr = 999999;
+      uint32_t oldchr = std::numeric_limits<uint32_t>::max();
       uint32_t oldstart = 0;
+      char oldstrand = '.';
       bool firstData = true;
       rcfile << "\"data\":[";
       for(uint32_t i = 0; i < ht.size(); ++i) {
-	if ((oldchr != ht[i].chr) || (oldstart != ht[i].start)) {
+	if ((oldchr != ht[i].chr) || (oldstart != ht[i].start) || (oldstrand != ht[i].strand)) {
 	  if (!firstData) rcfile << ',';
 	  firstData = false;
 	  nlohmann::json j;
@@ -149,10 +155,11 @@ namespace dicey
 	  j["strand"] = std::string(1, ht[i].strand);
 	  j["refalign"] = ht[i].refalign;
 	  j["queryalign"] = ht[i].queryalign;
-	  rcfile << j.dump();
+	  rcfile << j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 	}
 	oldchr = ht[i].chr;
 	oldstart = ht[i].start;
+	oldstrand = ht[i].strand;
       }
       rcfile << ']';
     }
@@ -227,6 +234,23 @@ namespace dicey
     else c.reverse = false;
     if (vm.count("outfile")) c.hasOutfile = true;
     else c.hasOutfile = false;
+    if (c.hasOutfile) {
+      // Check that the output file can be created
+      bool existed = boost::filesystem::exists(c.outfile);
+      std::ofstream probe(c.outfile.string().c_str(), std::ios::app);
+      bool ok = probe.good();
+      probe.close();
+      if ((ok) && (!existed)) boost::filesystem::remove(c.outfile);
+      if (!ok) {
+	std::cerr << "Error: Output file cannot be created: " << c.outfile.string() << std::endl;
+	return 1;
+      }
+    }
+    if (c.distance > 100) {
+      std::cerr << "Error: The neighborhood distance needs to be in the range 0 to 100!" << std::endl;
+      return 1;
+    }
+    if (c.maxNeighborhood == 0) c.maxNeighborhood = 1;
 
     // Truncate the output file
     if (c.hasOutfile) {
@@ -250,14 +274,22 @@ namespace dicey
     }
 
     // Reference index
-    csa_wt<> fm_index;
-    boost::filesystem::path op = c.genome.parent_path() / c.genome.stem();
-    std::string index_file = op.string() + ".fm9";
-    if (!load_from_checked_file(fm_index, index_file)) {
-      msg.push_back("Error: FM-Index cannot be loaded!");
+    DnaFM fm_index;
+    std::string fmerr;
+    if (!loadFMIdx(c, fm_index, fmerr)) {
+      msg.push_back(fmerr);
       jsonDnaHitOut(c, seqname, ht, msg);
       return 1;
     }
+    FaiHandle faih(c.genome.string());
+    faidx_t* fai = faih.fai;
+    if (fai == NULL) {
+      msg.push_back("Error: Could not retrieve sequence lengths!");
+      jsonDnaHitOut(c, seqname, ht, msg);
+      return 1;
+    }
+    fai_set_cache_size(fai, 16 * 1024 * 1024);
+    DnaFM::THits locations;
 
     // Input sequence
     std::vector<std::pair<std::string, std::string> > queries;
@@ -272,18 +304,21 @@ namespace dicey
       std::string line;
       std::string fan;
       std::string faseq;
+      bool inRecord = false;
       while(std::getline(fafile, line)) {
+	line = trimSpace(line);
 	if (line.empty()) continue;
 	if (line[0] == '>') {
-	  if ((!fan.empty()) && (!faseq.empty())) queries.push_back(std::make_pair(fan, faseq));
+	  if (inRecord) queries.push_back(std::make_pair(fan, faseq));
+	  inRecord = true;
 	  faseq = "";
 	  fan = line.substr(1);
-	} else faseq += line;
+	} else faseq += removeSpace(line);
       }
-      if ((!fan.empty()) && (!faseq.empty())) queries.push_back(std::make_pair(fan, faseq));
+      if (inRecord) queries.push_back(std::make_pair(fan, faseq));
     } else {
       // DNA sequence
-      queries.push_back(std::make_pair(std::string(), c.sequence));
+      queries.push_back(std::make_pair(std::string(), removeSpace(c.sequence)));
     }
 
     // Search each query sequence
@@ -331,28 +366,34 @@ namespace dicey
       typedef std::set<std::string> TStringSet;
       typedef std::vector<TStringSet> TFwdRevSearchSets;
       TFwdRevSearchSets fwrv(2, TStringSet());
-      neighbors(c.sequence, alphabet, c.distance, c.indel, c.maxNeighborhood, fwrv[0]);
+      bool complete = neighbors(c.sequence, alphabet, c.distance, c.indel, c.maxNeighborhood, fwrv[0]);
       // Debug
       //for(TStringSet::iterator it = fwrv[0].begin(); it != fwrv[0].end(); ++it) std::cerr << *it << std::endl;
       
       // Reverse complement set?
-      if (c.reverse) neighbors(revSequence, alphabet, c.distance, c.indel, c.maxNeighborhood, fwrv[1]);
+      if (c.reverse) {
+	if (!neighbors(revSequence, alphabet, c.distance, c.indel, c.maxNeighborhood, fwrv[1])) complete = false;
+      }
       
       // Check neighborhood size
-      if ((fwrv[0].size() >= c.maxNeighborhood) || (fwrv[1].size() >= c.maxNeighborhood)) {
+      if (!complete) {
 	std::string m = "Warning: Neighborhood size exceeds " + boost::lexical_cast<std::string>(c.maxNeighborhood) + " candidates. Only first " + boost::lexical_cast<std::string>(c.maxNeighborhood) + " neighbors are searched, results are likely incomplete!";
 	msg.push_back(m);
       }
       
       // Search
       uint32_t hits = 0;
-      for(uint32_t fwrvidx = 0; fwrvidx < fwrv.size(); ++fwrvidx) {
-	for(typename TStringSet::const_iterator it = fwrv[fwrvidx].begin(); ((it != fwrv[fwrvidx].end()) && (hits < c.max_locations)); ++it) {
-	  std::string query = *it;
+      std::vector<std::pair<uint32_t, std::string> > order;
+      searchOrder(fwrv, c.sequence, revSequence, order);
+      {
+	for(uint32_t oi = 0; ((oi < order.size()) && (hits < c.max_locations)); ++oi) {
+	  uint32_t fwrvidx = order[oi].first;
+	  std::string const& query = order[oi].second;
 	  std::size_t m = query.size();
-	  std::size_t occs = sdsl::count(fm_index, query.begin(), query.end());
+	  if (m == 0) continue;
+	  std::size_t occs = fm_index.count(query.begin(), query.end());
 	  if (occs > 0) {
-	    auto locations = locate(fm_index, query.begin(), query.begin() + m);
+	    fm_index.locate(query.begin(), query.end(), locations);
 	    std::sort(locations.begin(), locations.end());
 	    for(std::size_t i = 0; ((i < std::min(occs, c.max_locations)) && (hits < c.max_locations)); ++i) {
 	      int64_t bestPos = locations[i];
@@ -362,24 +403,18 @@ namespace dicey
 	      uint32_t chrpos = bestPos - cumsum;
 	      std::size_t pre_extract = c.pre_context;
 	      std::size_t post_extract = c.post_context;
-	      if (pre_extract > locations[i]) {
-		pre_extract = locations[i];
+	      std::string pre;
+	      std::string post;
+	      std::string s(query);
+	      if (!fetchHitContext(fai, seqname[refIndex], seqlen[refIndex] - 1, chrpos, query, pre_extract, post_extract, pre, post)) {
+		msg.push_back("Error: Genomic sequence cannot be retrieved, the FM-Index does not match the genome!");
+		jsonDnaHitOut(c, seqname, ht, msg);
+		return 1;
 	      }
-	      if (locations[i]+m+post_extract > fm_index.size()) {
-		post_extract = fm_index.size() - locations[i] - m;
-	      }
-	      auto s = extract(fm_index, locations[i] - pre_extract, locations[i] + m + post_extract - 1);
-	      std::string pre = s.substr(0, pre_extract);
-	      s = s.substr(pre_extract);
-	      if (pre.find_last_of('\n') != std::string::npos) {
-		pre = pre.substr(pre.find_last_of('\n')+1);
-	      }
-	      std::string post = s.substr(m);
-	      post = post.substr(0, post.find_first_of('\n'));
 	      
 	      // Genomic sequence
 	      std::string genomicseq = pre + s.substr(0, m) + post;
-	      if (pre.size() < chrpos) chrpos -= pre.size();
+	      chrpos -= pre.size();
 	      DnaScore<int32_t> sc(0, -1, -1, -1);
 	      typedef boost::multi_array<char, 2> TAlign;
 	      AlignConfig<false, true> global;
@@ -437,6 +472,13 @@ namespace dicey
       }
     
       // Sort
+      std::sort(ht.begin(), ht.end(), [](DnaHit const& a, DnaHit const& b) {
+	if (a.chr != b.chr) return a.chr < b.chr;
+	if (a.start != b.start) return a.start < b.start;
+	if (a.strand != b.strand) return a.strand < b.strand;
+	return a < b;
+      });
+      ht.erase(std::unique(ht.begin(), ht.end(), [](DnaHit const& a, DnaHit const& b) { return ((a.chr == b.chr) && (a.start == b.start) && (a.strand == b.strand)); }), ht.end());
       std::sort(ht.begin(), ht.end());
       
       // Output

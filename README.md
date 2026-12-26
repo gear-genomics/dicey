@@ -9,7 +9,7 @@
 
 Dicey is available as a [Bioconda package](https://anaconda.org/bioconda/dicey), as a pre-compiled statically linked binary from [Dicey's github release page](https://github.com/gear-genomics/dicey/releases), as a singularity container [SIF file](https://github.com/gear-genomics/dicey/releases) or as a minimal [Docker container](https://hub.docker.com/r/geargenomics/dicey/).
 
-`apt-get install -y build-essential g++ cmake zlib1g-dev libbz2-dev liblzma-dev libboost-all-dev autoconf`
+`apt-get install -y build-essential g++ zlib1g-dev libbz2-dev liblzma-dev libboost-all-dev autoconf`
 
 `git clone --recursive https://github.com/gear-genomics/dicey.git`
 
@@ -30,10 +30,11 @@ This will generate the binary `bin/dicey`.
 
 Searching a large reference genome requires a pre-built index on a bgzip compressed genome.
 
-`dicey index -o hg19.fa.fm9 hg19.fa.gz`
-
 `samtools faidx hg19.fa.gz`
 
+`dicey index hg19.fa.gz`
+
+The index is written next to the genome as `hg19.fa.fmi` and this is where dicey expects it.
 The indexing step is only required once. You can then search nucleotide sequences at a user-defined edit or hamming distance.
 
 `dicey hunt -g hg19.fa.gz TCTCTGCACACACGTTGT | python scripts/json2txt.py`

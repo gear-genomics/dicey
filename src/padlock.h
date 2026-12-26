@@ -4,6 +4,7 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
+#include <sstream>
 
 #define BOOST_DISABLE_ASSERTS
 #include <boost/multi_array.hpp>
@@ -23,7 +24,6 @@
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_int_distribution.hpp>
 
-#include <sdsl/suffix_arrays.hpp>
 #include <htslib/faidx.h>
 
 #include "neighbors.h"
@@ -32,8 +32,8 @@
 #include "thal.h"
 #include "util.h"
 #include "gtf.h"
+#include "fmindex.h"
 
-using namespace sdsl;
 
 namespace dicey
 {
@@ -151,7 +151,7 @@ namespace dicey
 
     // Parameters
     uint32_t maxNeighborHits = 1;  // Only actual sequence gives a hit
-    if (c.indel) maxNeighborHits = 2 * c.distance; // first base deletion and last base deletion give a hit
+    if (c.indel) maxNeighborHits = c.distance + 1; // the arm contains distance + 1 of the shortest neighbors, e.g., first base deletion and last base deletion
     if ((c.inputFasta) && (c.absent)) maxNeighborHits = 0;
     uint32_t expSeqHits = 1; // Only actual arm gives a hit
     if ((c.inputFasta) && (c.absent)) expSeqHits = 0; // FASTA seq. input not part of reference
@@ -168,7 +168,7 @@ namespace dicey
       c.primer3Config += boost::filesystem::path::preferred_separator;
       boost::filesystem::path filePath = c.primer3Config;
       filePath += "tetraloop.dh";
-      if (!boost::filesystem::exists(filePath)) {
+      if (!primer3ConfigComplete(c.primer3Config)) {
 	std::cerr << "Error: Config directory path appears to be incorrect!" << std::endl;
 	return 1;
       }
@@ -195,10 +195,13 @@ namespace dicey
     gRegions.resize(c.nchr.size(), TChromosomeRegions());
     if (c.inputFasta) {
       // FASTA input
-      parseFastaSeqs(c, gRegions, geneInfo);
+      if (parseFastaSeqs(c, gRegions, geneInfo) < 0) {
+	std::cerr << "Error: Input FASTA file cannot be read!" << std::endl;
+	return 1;
+      }
     } else {
       // Gene list
-      parseGTF(c, gRegions, geneInfo);
+      if (parseGTF(c, gRegions, geneInfo) < 0) return 1;
 
       // Check all genes have been found
       typename PadlockConfig::TGeneSet gtfSet;
@@ -225,42 +228,48 @@ namespace dicey
       dataIn.push(barFile);
       std::istream instream(&dataIn);
       std::string line;
-      uint64_t lcount = 0;
       std::string colcode;
       std::string barcode;
-      while(std::getline(instream, line)) {
-	if (!line.empty()) {
-	  if (lcount % 2 == 0) {
-	    if (line[0] == '>') {
-	      if (line.at(line.length() - 1) == '\r' ) colcode = line.substr(1, line.length() - 2);
-	      else colcode = line.substr(1);
-	    }
-	  } else {
-	    if (line.at(line.length() - 1) == '\r' ) barcode = boost::to_upper_copy(line.substr(0, line.length() - 1));
-	    else barcode = boost::to_upper_copy(line);
-	    if (numBarcodes < geneInfo.size()) {
-	      geneInfo[numBarcodes].barcode = barcode;
-	      geneInfo[numBarcodes].code = colcode;
-	      ++numBarcodes;
-	    } else break;
+      bool inRecord = false;
+      bool validBarcodes = true;
+      // Assigns the current FASTA record to the next gene
+      auto addBarcode = [&]() {
+	if (numBarcodes < geneInfo.size()) {
+	  if ((!isDna(barcode)) || (barcode.size() > 60)) {
+	    std::cerr << "Error: Barcode " << colcode << " is not a DNA sequence (A, C, G, T) of at most 60 nucleotides!" << std::endl;
+	    validBarcodes = false;
 	  }
-	  ++lcount;
+	  geneInfo[numBarcodes].barcode = barcode;
+	  geneInfo[numBarcodes].code = colcode;
+	  ++numBarcodes;
 	}
+      };
+      while ((validBarcodes) && (numBarcodes < geneInfo.size()) && (std::getline(instream, line))) {
+	line = trimSpace(line);
+	if (line.empty()) continue;
+	if (line[0] == '>') {
+	  if (inRecord) addBarcode();
+	  inRecord = true;
+	  colcode = trimSpace(line.substr(1));
+	  barcode.clear();
+	} else if (inRecord) barcode += boost::to_upper_copy(removeSpace(line));
       }
+      if ((validBarcodes) && (inRecord)) addBarcode();
       dataIn.pop();
       if (is_gz(c.barcodes)) dataIn.pop();
       barFile.close();
+      if (!validBarcodes) return 1;
     }
     if (numBarcodes < geneInfo.size()) {
-      std::cerr << "Warning: only " << numBarcodes << " barcodes available for " << geneInfo.size() << " genes!" << std::endl;
+      std::cerr << "Error: Only " << numBarcodes << " barcodes available for " << geneInfo.size() << " genes, please provide more barcodes!" << std::endl;
+      return 1;
     }
 
     // Reference index
-    csa_wt<> fm_index;  
-    boost::filesystem::path op = c.genome.parent_path() / c.genome.stem();
-    std::string index_file = op.string() + ".fm9";
-    if (!load_from_checked_file(fm_index, index_file)) {
-      std::cerr << "Error: FM-Index cannot be loaded!" << std::endl;
+    DnaFM fm_index;
+    std::string fmerr;
+    if (!loadFMIdx(c, fm_index, fmerr)) {
+      std::cerr << fmerr << std::endl;
       return 1;
     }
 
@@ -268,6 +277,17 @@ namespace dicey
     typedef std::set<char> TAlphabet;
     char tmp[] = {'A', 'C', 'G', 'T'};
     TAlphabet alphabet(tmp, tmp + sizeof(tmp) / sizeof(tmp[0]));
+
+    // Check that the output files can be created
+    if (!std::ofstream(c.outfile.string().c_str()).good()) {
+      std::cerr << "Error: Output file cannot be created: " << c.outfile.string() << std::endl;
+      return 1;
+    }
+    if ((c.json) && (!std::ofstream(c.jsonfile.string().c_str(), std::ios_base::out | std::ios_base::binary).good())) {
+      std::cerr << "Error: Output file cannot be created: " << c.jsonfile.string() << std::endl;
+      if (boost::filesystem::is_regular_file(c.outfile)) boost::filesystem::remove(c.outfile);
+      return 1;
+    }
 
     // JSON output
     boost::iostreams::filtering_ostream rcfile;
@@ -292,7 +312,7 @@ namespace dicey
       meta["gtf"] = c.gtfFile.string();
       meta["jsonfile"] = c.jsonfile.string();
       meta["hamming"] = (!c.indel);
-      rcfile << meta.dump() << ',';
+      rcfile << jsonText(meta) << ',';
       rcfile << "\"data\":{";
       rcfile << "\"columns\": [";
       rcfile << "\"Gene\", \"Symbol\", \"Code\", \"Position\", \"UCSC\", \"Strand\", \"FeatureCoordinates\", \"ProbeSeq\", \"SpacerLeft\", \"AnchorSeq\", \"BarcodeSeq\", \"SpacerRight\", \"PadlockSeq\", \"Arm1TM\", \"Arm2TM\", \"BarcodeTM\", \"ProbeTM\", \"Arm1GC\", \"Arm2GC\", \"BarcodeGC\", \"ProbeGC\"";
@@ -308,9 +328,27 @@ namespace dicey
     faidx_t* fai;
     if (c.inputFasta) fai = fai_load(c.infile.string().c_str());
     else fai = fai_load(c.genome.string().c_str());
+    // A failed run does not leave incomplete output files behind
+    auto abortRun = [&](std::string const& errmsg) {
+      std::cerr << errmsg << std::endl;
+      ofile.close();
+      if (boost::filesystem::is_regular_file(c.outfile)) boost::filesystem::remove(c.outfile);
+      if (c.json) {
+	rcfile.reset();
+	if (boost::filesystem::is_regular_file(c.jsonfile)) boost::filesystem::remove(c.jsonfile);
+      }
+      if (fai != NULL) fai_destroy(fai);
+      return 1;
+    };
+    if (fai == NULL) return abortRun("Error: FASTA index cannot be loaded!");
+    bool incompleteNeighbors = false;
     uint32_t targetlen = 2 * c.armlen;
     for(uint32_t refIndex = 0; refIndex < c.nchr.size(); ++refIndex) {
       for(uint32_t i = 0; i < gRegions[refIndex].size(); ++i) {
+	// Features cannot extend beyond the chromosome end
+	int32_t chrLen = faidx_seq_len(fai, c.chrname[refIndex].c_str());
+	if (gRegions[refIndex][i].end > chrLen) gRegions[refIndex][i].end = chrLen;
+	if (gRegions[refIndex][i].start >= gRegions[refIndex][i].end) continue;
 	int32_t seqlen = -1;
 	char* seq = faidx_fetch_seq(fai, c.chrname[refIndex].c_str(), gRegions[refIndex][i].start, gRegions[refIndex][i].end - 1, &seqlen);
 	if ((seq == NULL) || (seqlen < 0)) {
@@ -324,7 +362,12 @@ namespace dicey
 	if (exonlen >= targetlen) {
 	  std::string rexonseq(exonseq);
 	  revcomplement(rexonseq);
+	  std::size_t nextBad = exonseq.find_first_not_of("ACGT");
 	  for(uint32_t k = 0; k < (exonlen - targetlen + 1); ++k) {
+	    // Probes are designed for unambiguous sequence only
+	    if ((nextBad != std::string::npos) && (nextBad < k)) nextBad = exonseq.find_first_not_of("ACGT", k);
+	    if ((nextBad != std::string::npos) && (nextBad < k + targetlen)) continue;
+
 	    // Arm1
 	    std::string arm1 = exonseq.substr(k, c.armlen);
 	    double arm1GC = gccontent(arm1);
@@ -335,8 +378,8 @@ namespace dicey
 	    primer3thal::thal_results oiarm1;
 	    bool thalsuccess1 = primer3thal::thal(primer3thal::oligo1, primer3thal::oligo2, &a, &oiarm1);
 	    if ((!thalsuccess1) || (oiarm1.temp == primer3thal::THAL_ERROR_SCORE)) {
-	      std::cerr << "Error: Thermodynamical calculation failed!" << std::endl;
-	      return 1;
+	      free(seq);
+	      return abortRun("Error: Thermodynamical calculation failed!");
 	    }
 	    double arm1TM = oiarm1.temp;
 	    double armTMMax = 93 + arm1GC - 675.0 / c.armlen;  // ideal 81.5 instead of 93
@@ -352,8 +395,8 @@ namespace dicey
 	    primer3thal::thal_results oiarm2;
 	    bool thalsuccess2 = primer3thal::thal(primer3thal::oligo1, primer3thal::oligo2, &a, &oiarm2);
 	    if ((!thalsuccess2) || (oiarm2.temp == primer3thal::THAL_ERROR_SCORE)) {
-	      std::cerr << "Error: Thermodynamical calculation failed!" << std::endl;
-	      return 1;
+	      free(seq);
+	      return abortRun("Error: Thermodynamical calculation failed!");
 	    }
 	    double arm2TM = oiarm2.temp;
 	    armTMMax = 93 + arm2GC - 675.0 / c.armlen;
@@ -369,8 +412,8 @@ namespace dicey
 	    primer3thal::thal_results oiprobe;
 	    bool thalsuccess3 = primer3thal::thal(primer3thal::oligo1, primer3thal::oligo2, &a, &oiprobe);
 	    if ((!thalsuccess3) || (oiprobe.temp == primer3thal::THAL_ERROR_SCORE)) {
-	      std::cerr << "Error: Thermodynamical calculation failed!" << std::endl;
-	      return 1;
+	      free(seq);
+	      return abortRun("Error: Thermodynamical calculation failed!");
 	    }
 	    double probeTM = oiprobe.temp;
 	    double probeTMMin = 81.5 + probeGC - 675.0 / (2 * c.armlen);
@@ -378,11 +421,11 @@ namespace dicey
 	    if ((probeTM < probeTMMin) || (probeTM > probeTMMax)) continue;
 
 	    // Make sure the arms are unique
-	    std::size_t ucount1 = sdsl::count(fm_index, arm1.begin(), arm1.end());
-	    ucount1 += sdsl::count(fm_index, rarm1.begin(), rarm1.end());
+	    std::size_t ucount1 = fm_index.count(arm1.begin(), arm1.end());
+	    ucount1 += fm_index.count(rarm1.begin(), rarm1.end());
 	    if ((c.armMode) && (ucount1 > expSeqHits)) continue;
-	    std::size_t ucount2 = sdsl::count(fm_index, arm2.begin(), arm2.end());
-	    ucount2 += sdsl::count(fm_index, rarm2.begin(), rarm2.end());
+	    std::size_t ucount2 = fm_index.count(arm2.begin(), arm2.end());
+	    ucount2 += fm_index.count(rarm2.begin(), rarm2.end());
 	    if ((c.armMode) && (ucount2 > expSeqHits)) continue;
 
 	    // Probe mode: At least one arm unique
@@ -393,15 +436,15 @@ namespace dicey
 	      typedef std::set<std::string> TStringSet;
 	      typedef std::vector<TStringSet> TFwdRevSearchSets;
 	      TFwdRevSearchSets fwrv(2, TStringSet());
-	      neighbors(arm1, alphabet, c.distance, c.indel, 10000, fwrv[0]);  // X-bp difference, at most 10000 neighbors
-	      neighbors(rarm1, alphabet, c.distance, c.indel, 10000, fwrv[1]);
+	      if (!neighbors(arm1, alphabet, c.distance, c.indel, 10000, fwrv[0])) incompleteNeighbors = true;  // X-bp difference, at most 10000 neighbors
+	      if (!neighbors(rarm1, alphabet, c.distance, c.indel, 10000, fwrv[1])) incompleteNeighbors = true;
 	    
 	      std::vector<uint32_t> hits(2, 0);
 	      //std::cerr << gRegions[refIndex][i].strand << ',' << arm1 << ',' << rarm1 << std::endl;
 	      for(uint32_t fwrvidx = 0; fwrvidx < fwrv.size(); ++fwrvidx) {
 		for(typename TStringSet::const_iterator it = fwrv[fwrvidx].begin(); ((it != fwrv[fwrvidx].end()) && (hits[0] + hits[1] <= maxNeighborHits)); ++it) {
 		  std::string query = *it;
-		  std::size_t occs = sdsl::count(fm_index, query.begin(), query.end());
+		  std::size_t occs = fm_index.count(query.begin(), query.end());
 		  //if (occs > 0) std::cerr << *it << ',' << occs << std::endl;
 		  hits[fwrvidx] += occs;
 		}
@@ -411,13 +454,13 @@ namespace dicey
 	      // Search neighbors of arm2
 	      fwrv.clear();
 	      fwrv.resize(2, TStringSet());
-	      neighbors(arm2, alphabet, c.distance, c.indel, 10000, fwrv[0]);  // 1-bp difference, at most 10000 neighbors
-	      neighbors(rarm2, alphabet, c.distance, c.indel, 10000, fwrv[1]);
+	      if (!neighbors(arm2, alphabet, c.distance, c.indel, 10000, fwrv[0])) incompleteNeighbors = true;  // 1-bp difference, at most 10000 neighbors
+	      if (!neighbors(rarm2, alphabet, c.distance, c.indel, 10000, fwrv[1])) incompleteNeighbors = true;
 	      std::vector<uint32_t> hitsOther(2, 0);
 	      for(uint32_t fwrvidx = 0; fwrvidx < fwrv.size(); ++fwrvidx) {
 		for(typename TStringSet::const_iterator it = fwrv[fwrvidx].begin(); ((it != fwrv[fwrvidx].end()) && (hitsOther[0] + hitsOther[1] <= maxNeighborHits)); ++it) {
 		  std::string query = *it;
-		  std::size_t occs = sdsl::count(fm_index, query.begin(), query.end());
+		  std::size_t occs = fm_index.count(query.begin(), query.end());
 		  hitsOther[fwrvidx] += occs;
 		}
 	      }
@@ -442,17 +485,17 @@ namespace dicey
 	    primer3thal::thal_results oibartmp;
 	    bool thalsuccess5 = primer3thal::thal(primer3thal::oligo1, primer3thal::oligo2, &a, &oibartmp);
 	    if ((!thalsuccess5) || (oibartmp.temp == primer3thal::THAL_ERROR_SCORE)) {
-	      std::cerr << "Error: Thermodynamical calculation failed!" << std::endl;
-	      return 1;
+	      free(seq);
+	      return abortRun("Error: Thermodynamical calculation failed!");
 	    }
 	    double barTM = oibartmp.temp;
 	      
 	    // Output
 	    int32_t startpos = gRegions[refIndex][i].start + k + 1;
 	    if (gRegions[refIndex][i].strand == '-') startpos = gRegions[refIndex][i].end - k - targetlen + 1;
-	    ofile << geneInfo[gRegions[refIndex][i].lid].id << '\t';
-	    ofile << geneInfo[gRegions[refIndex][i].lid].symbol << '\t';
-	    ofile << geneInfo[gRegions[refIndex][i].lid].code << '\t';	    
+	    ofile << tsvText(geneInfo[gRegions[refIndex][i].lid].id) << '\t';
+	    ofile << tsvText(geneInfo[gRegions[refIndex][i].lid].symbol) << '\t';
+	    ofile << tsvText(geneInfo[gRegions[refIndex][i].lid].code) << '\t';	    
 	    ofile << c.chrname[refIndex] << ':' << startpos << '\t';
 	    if (c.inputFasta) ofile << "n.a." << '\t';
 	    else ofile << "https://genome.ucsc.edu/cgi-bin/hgTracks?db=" << c.ucscDB << "&position=" << c.chrname[refIndex] << ":" << startpos << "-" << startpos + targetlen - 1 << '\t'; 
@@ -473,33 +516,33 @@ namespace dicey
 	    if (c.json) {
 	      if (!firstRec) rcfile << ',';
 	      else firstRec = false;
-	      rcfile << "[";
-	      rcfile << "\"" << geneInfo[gRegions[refIndex][i].lid].id << "\", ";
-	      rcfile << "\"" << geneInfo[gRegions[refIndex][i].lid].symbol << "\", ";
-	      rcfile << "\"" << geneInfo[gRegions[refIndex][i].lid].code << "\", ";
-	      rcfile << "\"" << c.chrname[refIndex] << ':' << startpos << "\", ";
-	      if (c.inputFasta) rcfile << "\"n.a.\", ";
-	      else rcfile << "\"" << "https://genome.ucsc.edu/cgi-bin/hgTracks?db=" << c.ucscDB << "&position=" << c.chrname[refIndex] << ":" << startpos << "-" << startpos + targetlen - 1 << "\", ";
-	      rcfile << "\"" << gRegions[refIndex][i].strand << "\", ";
-	      rcfile << "\"" << c.chrname[refIndex] << ':' << gRegions[refIndex][i].start + 1 << '-' << gRegions[refIndex][i].end << "\", ";
-	      rcfile << "\"" << arm1 << '-' << arm2 << "\", ";
-	      if (c.spacerleft.size()) rcfile << "\"" << c.spacerleft << "\", ";
-	      else rcfile << "\"n.a.\", ";
-	      if (c.anchor.size()) rcfile << "\"" << c.anchor << "\", ";
-	      else rcfile << "\"n.a.\", ";
-	      rcfile << "\"" << geneInfo[gRegions[refIndex][i].lid].barcode << "\", ";
-	      if (c.spacerright.size()) rcfile << "\"" << c.spacerright << "\", ";
-	      else rcfile << "\"n.a.\", ";
-	      rcfile << "\"" << padlock << "\", ";
-	      rcfile << "\"" << arm1TM << "\", ";
-	      rcfile << "\"" << arm2TM << "\", ";
-	      rcfile << "\"" << barTM << "\", ";
-	      rcfile << "\"" << probeTM << "\", ";
-	      rcfile << "\"" << arm1GC << "\", ";
-	      rcfile << "\"" << arm2GC << "\", ";
-	      rcfile << "\"" << barGC << "\", ";
-	      rcfile << "\"" << probeGC << "\"";
-	      rcfile << ']';
+	      // All columns are text, numbers are formatted as in the tab-delimited output
+	      auto numText = [](double const v) { std::ostringstream os; os << v; return os.str(); };
+	      std::string const chrLabel = c.chrname[refIndex];
+	      nlohmann::json row = nlohmann::json::array();
+	      row.push_back(geneInfo[gRegions[refIndex][i].lid].id);
+	      row.push_back(geneInfo[gRegions[refIndex][i].lid].symbol);
+	      row.push_back(geneInfo[gRegions[refIndex][i].lid].code);
+	      row.push_back(chrLabel + ":" + boost::lexical_cast<std::string>(startpos));
+	      if (c.inputFasta) row.push_back("n.a.");
+	      else row.push_back("https://genome.ucsc.edu/cgi-bin/hgTracks?db=" + c.ucscDB + "&position=" + chrLabel + ":" + boost::lexical_cast<std::string>(startpos) + "-" + boost::lexical_cast<std::string>(startpos + targetlen - 1));
+	      row.push_back(std::string(1, gRegions[refIndex][i].strand));
+	      row.push_back(chrLabel + ":" + boost::lexical_cast<std::string>(gRegions[refIndex][i].start + 1) + "-" + boost::lexical_cast<std::string>(gRegions[refIndex][i].end));
+	      row.push_back(arm1 + "-" + arm2);
+	      row.push_back(c.spacerleft.size() ? c.spacerleft : std::string("n.a."));
+	      row.push_back(c.anchor.size() ? c.anchor : std::string("n.a."));
+	      row.push_back(geneInfo[gRegions[refIndex][i].lid].barcode);
+	      row.push_back(c.spacerright.size() ? c.spacerright : std::string("n.a."));
+	      row.push_back(padlock);
+	      row.push_back(numText(arm1TM));
+	      row.push_back(numText(arm2TM));
+	      row.push_back(numText(barTM));
+	      row.push_back(numText(probeTM));
+	      row.push_back(numText(arm1GC));
+	      row.push_back(numText(arm2GC));
+	      row.push_back(numText(barGC));
+	      row.push_back(numText(probeGC));
+	      rcfile << jsonText(row);
 	    }
 	    
 	    // Increase k for non-overlapping probes
@@ -510,12 +553,22 @@ namespace dicey
       }
     }
     fai_destroy(fai);
+    fai = NULL;
+    ofile.flush();
+    bool writeOk = ofile.good();
     ofile.close();
+    if (incompleteNeighbors) std::cerr << "Warning: The sequence neighborhood of at least one probe arm exceeds 10000 candidates, the off-target search is incomplete for the selected distance!" << std::endl;
     if (c.json) {
       rcfile << "]}}";
+      rcfile.flush();
+      if (!rcfile.good()) writeOk = false;
       rcfile.pop();
       rcfile.pop();
+      // The compressed stream reports no write errors, an empty file is a failed write
+      boost::system::error_code jsec;
+      if ((boost::filesystem::is_regular_file(c.jsonfile)) && (boost::filesystem::file_size(c.jsonfile, jsec) == 0)) writeOk = false;
     }
+    if (!writeOk) return abortRun("Error: Output files could not be written!");
     
     // Clean-up
     primer3thal::destroy_thal_structures();
@@ -538,7 +591,7 @@ namespace dicey
     generic.add_options()
       ("help,?", "show help message")
       ("genome,g", boost::program_options::value<boost::filesystem::path>(&c.genome), "genome file")
-      ("gtf,t", boost::program_options::value<boost::filesystem::path>(&c.gtfFile), "gtf/gff3 file")
+      ("gtf,t", boost::program_options::value<boost::filesystem::path>(&c.gtfFile), "gtf file")
       ("config,i", boost::program_options::value<boost::filesystem::path>(&c.primer3Config)->default_value("./src/primer3_config/"), "primer3 config directory")
       ("outfile,o", boost::program_options::value<boost::filesystem::path>(&c.outfile)->default_value("out.tsv"), "output file")
       ("json,j", boost::program_options::value<boost::filesystem::path>(&c.jsonfile), "gzipped JSON file [optional]")
@@ -558,8 +611,8 @@ namespace dicey
       ("tmdiff,z", boost::program_options::value<uint32_t>(&c.tmdiff)->default_value(2), "Tm difference between arms")
       ("gcmin", boost::program_options::value<double>(&c.mingcth)->default_value(0.4), "minimum arm GC fraction")
       ("gcmax", boost::program_options::value<double>(&c.maxgcth)->default_value(0.6), "maximum arm GC fraction")
-      ("attribute,u", boost::program_options::value<std::string>(&c.idname)->default_value("gene_id"), "gtf/gff3 attribute")
-      ("feature,f", boost::program_options::value<std::string>(&c.feature)->default_value("exon"), "gtf/gff3 feature")
+      ("attribute,u", boost::program_options::value<std::string>(&c.idname)->default_value("gene_id"), "gtf attribute")
+      ("feature,f", boost::program_options::value<std::string>(&c.feature)->default_value("exon"), "gtf feature")
       ("probe,p", "apply distance to entire probe, i.e., only one arm needs to be unique")
       ("overlapping,v", "allow overlapping probes")
       ;
@@ -613,6 +666,23 @@ namespace dicey
     if (vm.count("overlapping")) c.overlapping = true;
     else c.overlapping = false;
 
+    // Check parameters, the thermodynamic alignment supports probes of up to 60 nucleotides
+    if ((c.armlen < 10) || (c.armlen > 30)) {
+      std::cerr << "Error: The probe arm length needs to be in the range 10 to 30!" << std::endl;
+      return 1;
+    }
+    if (c.distance >= c.armlen) {
+      std::cerr << "Error: The neighborhood distance needs to be smaller than the probe arm length!" << std::endl;
+      return 1;
+    }
+    boost::to_upper(c.anchor);
+    boost::to_upper(c.spacerleft);
+    boost::to_upper(c.spacerright);
+    if (((!c.anchor.empty()) && (!isDna(c.anchor))) || ((!c.spacerleft.empty()) && (!isDna(c.spacerleft))) || ((!c.spacerright.empty()) && (!isDna(c.spacerright)))) {
+      std::cerr << "Error: Anchor and spacer sequences need to be DNA sequences (A, C, G, T)!" << std::endl;
+      return 1;
+    }
+
     // Check genome
     if (!(boost::filesystem::exists(c.genome) && boost::filesystem::is_regular_file(c.genome) && boost::filesystem::file_size(c.genome))) {
       std::cerr << "Error: Genome does not exist!" << std::endl;
@@ -648,12 +718,13 @@ namespace dicey
 	    std::string gline;
 	    getline(geneFile, gline);
 	    typedef boost::tokenizer< boost::char_separator<char> > Tokenizer;
-	    boost::char_separator<char> sep(" \t,;");
+	    boost::char_separator<char> sep(",;");
 	    Tokenizer tokens(gline, sep);
-	    Tokenizer::iterator tokIter = tokens.begin();
-	    if (tokIter!=tokens.end()) {
-	      std::string geneName=*tokIter++;
-	      c.geneset.insert(geneName);
+	    // Gene names of a line are separated by comma or semicolon, further white space separated columns are ignored
+	    for(Tokenizer::iterator tokIter = tokens.begin(); tokIter != tokens.end(); ++tokIter) {
+	      std::string piece = trimSpace(*tokIter);
+	      piece = piece.substr(0, piece.find_first_of(" \t\r"));
+	      if (!piece.empty()) c.geneset.insert(piece);
 	    }
 	  }
 	  geneFile.close();
@@ -665,6 +736,10 @@ namespace dicey
     if (c.nchr.empty()) {
       if (c.inputFasta) {
 	faidx_t* fai = fai_load(c.infile.string().c_str());
+	if (fai == NULL) {
+	  std::cerr << "Error: Input FASTA file cannot be indexed, please provide an uncompressed or bgzipped FASTA file in a writable directory!" << std::endl;
+	  return 1;
+	}
 	c.chrname.resize(faidx_nseq(fai));
 	for(int32_t refIndex = 0; refIndex < faidx_nseq(fai); ++refIndex) {
 	  std::string chrName = faidx_iseq(fai, refIndex);
@@ -675,6 +750,10 @@ namespace dicey
 	fai_destroy(fai);
       } else {
 	faidx_t* fai = fai_load(c.genome.string().c_str());
+	if (fai == NULL) {
+	  std::cerr << "Error: Genome FASTA index cannot be loaded, please compress the genome with bgzip and index it with samtools faidx!" << std::endl;
+	  return 1;
+	}
 	c.chrname.resize(faidx_nseq(fai));
 	for(int32_t refIndex = 0; refIndex < faidx_nseq(fai); ++refIndex) {
 	  std::string chrName = faidx_iseq(fai, refIndex);

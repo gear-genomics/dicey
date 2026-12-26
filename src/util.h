@@ -208,14 +208,70 @@ namespace dicey
   inline std::string
   replaceNonDna(std::string const& str, std::vector<std::string>& msg) {
     std::string out;
+    bool replaced = false;
     for(uint32_t i = 0; i<str.size();++i) {
       if ((str[i] == 'A') || (str[i] == 'C') || (str[i] == 'G') || (str[i] == 'T')) out = out.append(str, i, 1);
       else {
-	msg.push_back("Warning: Non-DNA character in nucleotide sequence detected and replaced by 'N'!");
+	replaced = true;
 	out = out.append("N");
       }
     }
+    if (replaced) msg.push_back("Warning: Non-DNA character in nucleotide sequence detected and replaced by 'N'!");
     return out;
+  }
+
+  // All thermodynamic parameter files need to be present
+  inline bool
+  primer3ConfigComplete(boost::filesystem::path const& dir) {
+    static const char* files[] = {"dangle.dh", "dangle.ds", "loops.dh", "loops.ds", "stack.dh", "stack.ds", "stackmm.dh", "stackmm.ds", "tetraloop.dh", "tetraloop.ds", "triloop.dh", "triloop.ds", "tstack2.dh", "tstack2.ds", "tstack.dh", "tstack_tm_inf.ds"};
+    for(uint32_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+      boost::filesystem::path p = dir;
+      p += files[i];
+      if (!boost::filesystem::is_regular_file(p)) return false;
+    }
+    return true;
+  }
+
+  inline bool
+  isDna(std::string const& s) {
+    return ((!s.empty()) && (s.find_first_not_of("ACGT") == std::string::npos));
+  }
+
+  // Text for a tab-delimited column
+  inline std::string
+  tsvText(std::string const& s) {
+    std::string out(s);
+    for(uint32_t i = 0; i < out.size(); ++i) {
+      if ((out[i] == '\t') || (out[i] == '\n') || (out[i] == '\r')) out[i] = ' ';
+    }
+    return out;
+  }
+
+  // Remove white space, e.g., Windows line endings
+  inline std::string
+  removeSpace(std::string const& str) {
+    std::string out;
+    for(uint32_t i = 0; i < str.size(); ++i) {
+      if (!std::isspace((unsigned char) str[i])) out.push_back(str[i]);
+    }
+    return out;
+  }
+
+  // Remove leading and trailing white space
+  inline std::string
+  trimSpace(std::string const& str) {
+    std::size_t b = 0;
+    std::size_t e = str.size();
+    while ((b < e) && (std::isspace((unsigned char) str[b]))) ++b;
+    while ((e > b) && (std::isspace((unsigned char) str[e-1]))) --e;
+    return str.substr(b, e - b);
+  }
+
+  // JSON text of a record, invalid UTF-8 in user-provided names is replaced
+  template<typename TJson>
+  inline std::string
+  jsonText(TJson const& j) {
+    return j.dump(-1, ' ', false, TJson::error_handler_t::replace);
   }
 
 

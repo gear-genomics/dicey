@@ -32,7 +32,7 @@ displayUsage() {
   std::cout << std::endl;
 }
 
-int main(int argc, char **argv) {
+int diceyMain(int argc, char **argv) {
   if (argc < 2) { 
     printTitle("Dicey");
     displayUsage();
@@ -58,6 +58,9 @@ int main(int argc, char **argv) {
     bsd();
     return 0;
   }
+  else if ((std::string(argv[1]) == "selftest")) {
+    return indexSelfTest();
+  }
   else if ((std::string(argv[1]) == "index")) {
     return index(argc-1,argv+1);
   }
@@ -75,3 +78,15 @@ int main(int argc, char **argv) {
   }
 }
 
+int main(int argc, char **argv) {
+  try {
+    return diceyMain(argc, argv);
+  } catch (boost::program_options::error const& e) {
+    std::cerr << "Error: Invalid command-line arguments, " << e.what() << std::endl;
+  } catch (std::bad_alloc const&) {
+    std::cerr << "Error: Out of memory!" << std::endl;
+  } catch (std::exception const& e) {
+    std::cerr << "Error: " << e.what() << std::endl;
+  }
+  return 1;
+}
